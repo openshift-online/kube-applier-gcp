@@ -1,0 +1,51 @@
+{{- /*
+enabled must be a real boolean: every non-empty string is truthy, so a string
+"false" (Argo CD forceString parameters, quoted values files) would otherwise
+switch collection on and fail installs on clusters without the GMP CRD.
+*/ -}}
+{{- if not (kindIs "bool" .Values.podMonitoring.enabled) }}
+{{- fail "podMonitoring.enabled must be a boolean (true or false)" }}
+{{- end }}
+{{- if .Values.podMonitoring.enabled }}
+{{- /*
+Guards sit inside the gate so a disabled chart never evaluates them. An empty
+allowlist would render () and silently keep nothing; an entry that is not a
+plain metric-name prefix could widen the filter with regex syntax and route
+arbitrary families into Cloud Monitoring. The list-kind check comes first
+because range and join also accept a map: range yields only its values, so the
+guard would never see the keys that join then puts into the regex.
+*/ -}}
+{{- if not (kindIs "slice" .Values.podMonitoring.keepPrefixes) }}
+{{- fail "podMonitoring.keepPrefixes must be a list of metric-name prefixes" }}
+{{- end }}
+{{- if not .Values.podMonitoring.keepPrefixes }}
+{{- fail "podMonitoring.keepPrefixes must not be empty" }}
+{{- end }}
+{{- range .Values.podMonitoring.keepPrefixes }}
+{{- if not (regexMatch "^[a-zA-Z_:][a-zA-Z0-9_:]*$" (toString .)) }}
+{{- fail (printf "podMonitoring.keepPrefixes entry %q is not a metric-name prefix" (toString .)) }}
+{{- end }}
+{{- end }}
+apiVersion: monitoring.googleapis.com/v1
+kind: PodMonitoring
+metadata:
+  name: kube-applier-gcp
+  namespace: {{ .Values.namespace }}
+  labels:
+    app: kube-applier-gcp
+spec:
+  selector:
+    matchLabels:
+      app: kube-applier-gcp
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ required "podMonitoring.interval is required when podMonitoring.enabled is true" .Values.podMonitoring.interval | quote }}
+      metricRelabeling:
+        # Prometheus fully anchors every relabel regex (^(?s:<regex>)$), so the
+        # trailing .* is what turns each entry into a prefix match. Without it
+        # no real series name would match and collection would ingest nothing.
+        - action: keep
+          sourceLabels: [__name__]
+          regex: {{ printf "^(?:(%s).*)$" (join "|" .Values.podMonitoring.keepPrefixes) | replace "'" "''" | printf "'%s'" }}
+{{- end }}

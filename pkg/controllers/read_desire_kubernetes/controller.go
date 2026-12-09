@@ -115,10 +115,18 @@ func NewReadDesireKubernetesController(
 		),
 	}
 
+	// Every child shares one memoized informer identity, never one per document or
+	// per target GVR, so informer_* cardinality does not grow with the number or
+	// kind of ReadDesires. As with the shared queue name (D-12),
+	// informer_queued_items and informer_store_resource_version are last-writer-wins
+	// across children, while the latency histogram aggregates.
 	c.informer = cache.NewSharedIndexInformerWithOptions(
 		&listWatchWithoutWatchListSemantics{ListWatch: c.singleObjectListWatch()},
 		&unstructured.Unstructured{},
-		cache.SharedIndexInformerOptions{ResyncPeriod: ResyncDuration},
+		cache.SharedIndexInformerOptions{
+			ResyncPeriod: ResyncDuration,
+			Identifier:   metrics.InformerIdentity(metrics.InformerReadDesireKubeTargets),
+		},
 	)
 
 	if _, err := c.informer.AddEventHandler(cache.ResourceEventHandlerFuncs{

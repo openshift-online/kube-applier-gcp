@@ -12,3 +12,19 @@ replicas: 1
 
 # Must match var.kube_applier_namespace in the MC Terraform module.
 namespace: kube-applier-system
+
+# Google Managed Prometheus collection. Off by default: the
+# monitoring.googleapis.com/v1 PodMonitoring CRD ships with the GMP operator and is
+# absent on kind and local clusters, where applying the CR would fail the install.
+podMonitoring:
+  enabled: false
+  interval: 30s
+  # Each entry is a literal metric-name prefix; the chart builds a fully anchored keep regex from them.
+  keepPrefixes:
+    - kube_applier_
+    - workqueue_
+    - rest_client_
+    - leader_election_
+    - informer_
+    - go_
+    - process_

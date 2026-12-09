@@ -129,6 +129,39 @@ func TestManagerSyncOnce_Metrics_SpecUnchangedSkipped(t *testing.T) {
 	metricstest.AssertSyncIncrement(t, before, after, "read", "success", "Skipped")
 }
 
+// D-04: an UpdateTime-only change rebuilds the child and counts as a normal
+// successful pass, the same outcome as a spec-change rebuild.
+func TestManagerSyncOnce_Metrics_UpdateTimeOnlyRebuild(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	crud := listertesting.NewFakeCRUD[kubeapplier.ReadDesire, *kubeapplier.ReadDesire]()
+	created, err := crud.Create(ctx, newReadDesire(t, configMapTarget("x")))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	factory := &recordingFakeFactory{}
+	c := newTestController(crud, factory, nil)
+	defer c.stopAll()
+	defer cancel()
+
+	if err := c.SyncOnce(ctx, testKey()); err != nil {
+		t.Fatalf("first SyncOnce: %v", err)
+	}
+	<-factory.fakes[0].started
+
+	// Replace the stored copy unchanged: the UpdateTime advances, the spec does not.
+	if _, err := crud.Replace(ctx, created); err != nil {
+		t.Fatalf("replace: %v", err)
+	}
+
+	before := metricstest.SyncSnapshot(t)
+	if err := c.SyncOnce(ctx, testKey()); err != nil {
+		t.Fatalf("second SyncOnce: %v", err)
+	}
+	after := metricstest.SyncSnapshot(t)
+
+	metricstest.AssertSyncIncrement(t, before, after, "read", "success", "NoErrors")
+}
+
 func TestManagerSyncOnce_Metrics_NilDesireSkipped(t *testing.T) {
 	ctx := context.Background()
 	statusCRUD := listertesting.NewFakeCRUD[kubeapplier.ReadDesire, *kubeapplier.ReadDesire]()

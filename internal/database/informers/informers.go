@@ -46,6 +46,7 @@ func NewKubeApplierInformersWithResyncPeriod(specsClient *firestore.Client, resy
 	applyInf := newDesireInformer(
 		specsClient.Collection(database.CollectionApplyDesires),
 		metrics.CollectionApplyDesires,
+		metrics.InformerApplyDesires,
 		&kubeapplier.ApplyDesire{},
 		func(snap *firestore.DocumentSnapshot) (runtime.Object, error) {
 			return database.SnapshotToApplyDesire(snap)
@@ -67,6 +68,7 @@ func NewKubeApplierInformersWithResyncPeriod(specsClient *firestore.Client, resy
 	deleteInf := newDesireInformer(
 		specsClient.Collection(database.CollectionDeleteDesires),
 		metrics.CollectionDeleteDesires,
+		metrics.InformerDeleteDesires,
 		&kubeapplier.DeleteDesire{},
 		func(snap *firestore.DocumentSnapshot) (runtime.Object, error) {
 			return database.SnapshotToDeleteDesire(snap)
@@ -88,6 +90,7 @@ func NewKubeApplierInformersWithResyncPeriod(specsClient *firestore.Client, resy
 	readInf := newDesireInformer(
 		specsClient.Collection(database.CollectionReadDesires),
 		metrics.CollectionReadDesires,
+		metrics.InformerReadDesires,
 		&kubeapplier.ReadDesire{},
 		func(snap *firestore.DocumentSnapshot) (runtime.Object, error) {
 			return database.SnapshotToReadDesire(snap)
@@ -119,6 +122,7 @@ func NewKubeApplierInformersWithResyncPeriod(specsClient *firestore.Client, resy
 func newDesireInformer(
 	ref *firestore.CollectionRef,
 	collection metrics.Collection,
+	kind metrics.InformerKind,
 	exampleObj runtime.Object,
 	convertFn func(*firestore.DocumentSnapshot) (runtime.Object, error),
 	listFn func([]*firestore.DocumentSnapshot) (runtime.Object, error),
@@ -130,6 +134,9 @@ func newDesireInformer(
 		exampleObj,
 		cache.SharedIndexInformerOptions{
 			ResyncPeriod: resyncPeriod,
+			// kind is always the typed constant, never derived from ref, so the
+			// informer_* identity set stays the enumerated kinds.
+			Identifier: metrics.InformerIdentity(kind),
 		},
 	)
 }

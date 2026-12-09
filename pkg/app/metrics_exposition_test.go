@@ -21,6 +21,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/rest"
@@ -28,9 +29,13 @@ import (
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	clientgometrics "k8s.io/client-go/tools/metrics"
+	"k8s.io/component-base/metrics/legacyregistry"
 	"k8s.io/klog/v2"
+	utilsclock "k8s.io/utils/clock"
 
 	"github.com/openshift-online/kube-applier-gcp/internal/database/listertesting"
+	"github.com/openshift-online/kube-applier-gcp/internal/metrics"
+	"github.com/openshift-online/kube-applier-gcp/internal/statuscache"
 	"github.com/openshift-online/kube-applier-gcp/pkg/api/kubeapplier"
 	"github.com/openshift-online/kube-applier-gcp/pkg/controllers/apply_desire"
 	"github.com/openshift-online/kube-applier-gcp/pkg/controllers/delete_desire"
@@ -71,6 +76,8 @@ var projectFamilies = []familySpec{
 	{"kube_applier_firestore_requests_total", "COUNTER", []string{"code", "database", "operation"}},
 	{"kube_applier_firestore_request_duration_seconds", "HISTOGRAM", []string{"database", "operation"}},
 	{"kube_applier_watch_stream_errors_total", "COUNTER", []string{"collection"}},
+	{"kube_applier_desires", "GAUGE", []string{"desire_type", "state"}},
+	{"kube_applier_desire_convergence_lag_seconds", "GAUGE", []string{"desire_type"}},
 }
 
 // upgradeTripwireFamilies pins families owned by k8s.io/component-base and
@@ -106,6 +113,13 @@ var upgradeTripwireFamilies = []familySpec{
 	{"workqueue_retries_total", "COUNTER", []string{"name"}},
 	{"workqueue_unfinished_work_seconds", "GAUGE", []string{"name"}},
 	{"workqueue_work_duration_seconds", "HISTOGRAM", []string{"name"}},
+
+	// The informer_* families come from client-go's FIFO metrics provider and
+	// appear only for informers built with an Identifier (INFM-01). Every
+	// series carries the four labels, with group and version empty (D-05).
+	{"informer_queued_items", "GAUGE", []string{"group", "name", "resource", "version"}},
+	{"informer_processing_latency_seconds", "HISTOGRAM", []string{"group", "name", "resource", "version"}},
+	{"informer_store_resource_version", "GAUGE", []string{"group", "name", "resource", "version"}},
 }
 
 // allowedWorkqueueNames is the complete set of workqueue name label values the
@@ -142,6 +156,10 @@ var (
 	queueSources = &fixture{run: setupQueues}
 	// upstreamSources drives the client-go and leader-election providers.
 	upstreamSources = &fixture{run: setupUpstreamSources}
+	// informerSources runs an informer with a bounded Identifier.
+	informerSources = &fixture{run: setupInformerSource}
+	// desireSources registers the desire collector.
+	desireSources = &fixture{run: setupDesireSource}
 )
 
 func newNeverRunInformer(example runtime.Object) cache.SharedIndexInformer {
@@ -257,6 +275,72 @@ func setupUpstreamSources() error {
 	clientgometrics.TransportCAReloads.Increment("success", "unchanged")
 	clientgometrics.TransportCacheGCCalls.Increment("deleted")
 	clientgometrics.ExecPluginCalls.Increment(0, "no_error")
+	return nil
+}
+
+// setupInformerSource runs one informer built with a bounded Identifier, so the
+// informer_* families appear. Its series are gathered by later tests, so the
+// informer must outlive this function: the context is never cancelled, because
+// the fixture runs once per test binary and the informer dies with the process.
+func setupInformerSource() error {
+	return runIdentifiedInformer(context.Background())
+}
+
+// setupDesireSource registers the desire collector over ready fake informers
+// and a seeded status cache on the registry that serves /metrics. The context
+// is never cancelled for the same reason as setupInformerSource.
+func setupDesireSource() error {
+	return registerDesireCollector(context.Background())
+}
+
+// runIdentifiedInformer runs an informer over an empty list with the apply
+// desires identity and waits for it to sync.
+func runIdentifiedInformer(ctx context.Context) error {
+	emptyList := &kubeapplier.ApplyDesireList{}
+	emptyList.ResourceVersion = "0"
+	informer := cache.NewSharedIndexInformerWithOptions(
+		noWatchListLW{&cache.ListWatch{
+			ListWithContextFunc: func(context.Context, metav1.ListOptions) (runtime.Object, error) {
+				return emptyList, nil
+			},
+			WatchFuncWithContext: func(context.Context, metav1.ListOptions) (watch.Interface, error) {
+				return watch.NewFake(), nil
+			},
+		}},
+		&kubeapplier.ApplyDesire{},
+		cache.SharedIndexInformerOptions{Identifier: metrics.InformerIdentity(metrics.InformerApplyDesires)},
+	)
+	go informer.RunWithContext(ctx)
+
+	syncCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if !cache.WaitForCacheSync(syncCtx.Done(), informer.HasSynced) {
+		return fmt.Errorf("identified informer did not sync within 10s")
+	}
+	return nil
+}
+
+// registerDesireCollector registers newDesireCollector over three synced fake
+// informers holding one ApplyDesire spec and a seeded status cache.
+func registerDesireCollector(ctx context.Context) error {
+	spec := newConfigMapApplyDesire("exposition")
+	fakeDB := listertesting.NewFakeKubeApplierDBClient()
+	created, err := fakeDB.ApplyDesireSpecsCRUD().Create(ctx, spec)
+	if err != nil {
+		return fmt.Errorf("seed apply spec: %w", err)
+	}
+	db := statuscache.NewClient(fakeDB)
+
+	f := newFakeDesireInformers([]kubeapplier.ApplyDesire{*created}, nil, nil, 0)
+	if err := f.startAndSync(ctx); err != nil {
+		return err
+	}
+	if err := seedStatusSources(ctx, db); err != nil {
+		return err
+	}
+	if err := legacyregistry.Registerer().Register(newDesireCollector(utilsclock.RealClock{}, f, db)); err != nil {
+		return fmt.Errorf("register desire collector: %w", err)
+	}
 	return nil
 }
 
@@ -383,6 +467,7 @@ func scrapeMetrics(t *testing.T) map[string]*dto.MetricFamily {
 
 func TestMetricsExposition_ProjectFamilies(t *testing.T) {
 	healthSources.ensure(t)
+	desireSources.ensure(t)
 	mfs := scrapeMetrics(t)
 	assertFamilies(t, mfs, projectFamilies, "")
 
@@ -402,6 +487,7 @@ func TestMetricsExposition_ProjectFamilies(t *testing.T) {
 func TestMetricsExposition_UpgradeTripwire(t *testing.T) {
 	queueSources.ensure(t)
 	upstreamSources.ensure(t)
+	informerSources.ensure(t)
 	assertFamilies(t, scrapeMetrics(t), upgradeTripwireFamilies,
 		" (upgrade tripwire: if k8s.io/component-base or client-go was just bumped, review the upstream metric change and update upgradeTripwireFamilies)")
 }
@@ -463,5 +549,109 @@ func TestMetricsExposition_WorkqueueNamesFixed(t *testing.T) {
 		if !seenInAdds[name] {
 			t.Errorf("workqueue_adds_total has no series for queue %q", name)
 		}
+	}
+}
+
+// TestMetricsExposition_DesireSeriesBounded asserts the desire families on the
+// served /metrics handler carry exactly the enumerated label sets.
+func TestMetricsExposition_DesireSeriesBounded(t *testing.T) {
+	desireSources.ensure(t)
+	mfs := scrapeMetrics(t)
+
+	wantPairs := []string{
+		"desire_type=apply,state=degraded", "desire_type=apply,state=failing", "desire_type=apply,state=successful",
+		"desire_type=delete,state=degraded", "desire_type=delete,state=failing", "desire_type=delete,state=successful",
+		"desire_type=read,state=failing", "desire_type=read,state=successful",
+	}
+	var gotPairs, gotLag []string
+	for _, mf := range mfs {
+		switch mf.GetName() {
+		case "kube_applier_desires":
+			for _, m := range mf.GetMetric() {
+				labels := labelMap(m.GetLabel())
+				gotPairs = append(gotPairs, "desire_type="+labels["desire_type"]+",state="+labels["state"])
+			}
+		case "kube_applier_desire_convergence_lag_seconds":
+			for _, m := range mf.GetMetric() {
+				gotLag = append(gotLag, labelMap(m.GetLabel())["desire_type"])
+			}
+		}
+	}
+	sort.Strings(gotPairs)
+	sort.Strings(gotLag)
+	if !slices.Equal(gotPairs, wantPairs) {
+		t.Errorf("kube_applier_desires label pairs = %v, want exactly %v", gotPairs, wantPairs)
+	}
+	if want := []string{"apply", "delete", "read"}; !slices.Equal(gotLag, want) {
+		t.Errorf("kube_applier_desire_convergence_lag_seconds desire_type values = %v, want %v", gotLag, want)
+	}
+}
+
+// labelMap indexes label pairs by name. It is generic over the pair type so the
+// test needs no direct import of the client model module.
+func labelMap[P interface {
+	GetName() string
+	GetValue() string
+}](pairs []P) map[string]string {
+	out := make(map[string]string, len(pairs))
+	for _, lp := range pairs {
+		out[lp.GetName()] = lp.GetValue()
+	}
+	return out
+}
+
+// TestMetricsExposition_InformerIdentitiesBounded asserts every informer_*
+// series carries one of the four enumerated identities, with group and version
+// present and empty (D-05). It never asserts an informer_store_resource_version
+// value, which is an opaque resource version.
+func TestMetricsExposition_InformerIdentitiesBounded(t *testing.T) {
+	queueSources.ensure(t)
+	informerSources.ensure(t)
+	mfs := scrapeMetrics(t)
+
+	allowedResources := []string{
+		string(metrics.InformerApplyDesires),
+		string(metrics.InformerDeleteDesires),
+		string(metrics.InformerReadDesires),
+		string(metrics.InformerReadDesireKubeTargets),
+	}
+	resourcesByFamily := map[string][]string{}
+	for _, mf := range mfs {
+		if !strings.HasPrefix(mf.GetName(), "informer_") {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			labels := map[string]*string{}
+			for _, lp := range m.GetLabel() {
+				v := lp.GetValue()
+				labels[lp.GetName()] = &v
+			}
+			for _, name := range []string{"group", "version"} {
+				v, present := labels[name]
+				if !present {
+					t.Errorf("family %q series has no %q label pair", mf.GetName(), name)
+				} else if *v != "" {
+					t.Errorf("family %q has %s=%q, want the empty string", mf.GetName(), name, *v)
+				}
+			}
+			if v := labels["name"]; v == nil || *v != metrics.InformerIdentityName {
+				t.Errorf("family %q has name label %v, want %q", mf.GetName(), v, metrics.InformerIdentityName)
+			}
+			resource := labels["resource"]
+			if resource == nil || !slices.Contains(allowedResources, *resource) {
+				t.Errorf("family %q has resource label %v, want one of %v", mf.GetName(), resource, allowedResources)
+				continue
+			}
+			resourcesByFamily[mf.GetName()] = append(resourcesByFamily[mf.GetName()], *resource)
+		}
+	}
+
+	if !slices.Contains(resourcesByFamily["informer_queued_items"], string(metrics.InformerApplyDesires)) {
+		t.Errorf("informer_queued_items has no resource=%s series; got %v",
+			metrics.InformerApplyDesires, resourcesByFamily["informer_queued_items"])
+	}
+	if !slices.Contains(resourcesByFamily["informer_store_resource_version"], string(metrics.InformerReadDesireKubeTargets)) {
+		t.Errorf("informer_store_resource_version has no resource=%s series; got %v",
+			metrics.InformerReadDesireKubeTargets, resourcesByFamily["informer_store_resource_version"])
 	}
 }

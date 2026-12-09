@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"k8s.io/component-base/metrics/legacyregistry"
 )
 
@@ -136,6 +137,43 @@ func CounterSnapshot(t testing.TB, family string) map[string]float64 {
 	}
 	t.Fatalf("metric family %s not found in legacyregistry", family)
 	return nil
+}
+
+// GaugeSeriesFrom gathers g and returns every series of the named gauge family
+// keyed by Key over all its labels. It returns an empty, non-nil map when the
+// family is absent and fails the test only when the gather itself fails. Use it
+// to assert that a family is absent; use GaugeSnapshotFrom to assert presence.
+func GaugeSeriesFrom(t testing.TB, g prometheus.Gatherer, family string) map[string]float64 {
+	t.Helper()
+	families, err := g.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	series := map[string]float64{}
+	for _, mf := range families {
+		if mf.GetName() != family {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			pairs := make([]string, 0, 2*len(m.GetLabel()))
+			for _, lp := range m.GetLabel() {
+				pairs = append(pairs, lp.GetName(), lp.GetValue())
+			}
+			series[Key(pairs...)] = m.GetGauge().GetValue()
+		}
+	}
+	return series
+}
+
+// GaugeSnapshotFrom is GaugeSeriesFrom that also fails the test when the family
+// is absent, so no presence test can pass vacuously.
+func GaugeSnapshotFrom(t testing.TB, g prometheus.Gatherer, family string) map[string]float64 {
+	t.Helper()
+	series := GaugeSeriesFrom(t, g, family)
+	if len(series) == 0 {
+		t.Fatalf("metric family %s not found or empty", family)
+	}
+	return series
 }
 
 // HistogramSample is one histogram child: its sample count, sum, and cumulative

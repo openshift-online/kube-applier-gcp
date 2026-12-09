@@ -49,12 +49,13 @@ func testKey() keys.ReadDesireKey {
 // fakePerInstance is a stand-in for ReadDesireKubernetesController that
 // records its lifecycle so the manager test can assert on start/stop ordering.
 type fakePerInstance struct {
-	target  kubeapplier.ResourceReference
-	spec    kubeapplier.ReadDesireSpec
-	mu      sync.Mutex
-	running bool
-	started chan struct{}
-	stopped chan struct{}
+	target         kubeapplier.ResourceReference
+	spec           kubeapplier.ReadDesireSpec
+	specUpdateTime time.Time
+	mu             sync.Mutex
+	running        bool
+	started        chan struct{}
+	stopped        chan struct{}
 }
 
 func newFakePerInstance(spec kubeapplier.ReadDesireSpec) *fakePerInstance {
@@ -90,9 +91,10 @@ type recordingFakeFactory struct {
 }
 
 func (f *recordingFakeFactory) Build(
-	_ keys.ReadDesireKey, spec kubeapplier.ReadDesireSpec, _ time.Time,
+	_ keys.ReadDesireKey, spec kubeapplier.ReadDesireSpec, specUpdateTime time.Time,
 ) (PerInstanceController, error) {
 	fake := newFakePerInstance(spec)
+	fake.specUpdateTime = specUpdateTime
 	f.fakes = append(f.fakes, fake)
 	return fake, nil
 }
@@ -260,6 +262,57 @@ func TestManagerSyncOnce_RestartsOnSpecMetadataChange(t *testing.T) {
 	<-factory.fakes[1].started
 	if factory.fakes[1].spec.GroupKey != "group-2" {
 		t.Errorf("new controller GroupKey = %q, want %q", factory.fakes[1].spec.GroupKey, "group-2")
+	}
+}
+
+// D-04: a spec document whose UpdateTime advances while ReadDesireSpec stays
+// equal must rebuild the child, so the child's observed time follows the spec.
+func TestManagerSyncOnce_RebuildsOnUpdateTimeOnlyChange(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	crud := listertesting.NewFakeCRUD[kubeapplier.ReadDesire, *kubeapplier.ReadDesire]()
+	created, err := crud.Create(ctx, newReadDesire(t, configMapTarget("x")))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	factory := &recordingFakeFactory{}
+	c := newTestController(crud, factory, nil)
+	key := testKey()
+
+	if err := c.SyncOnce(ctx, key); err != nil {
+		t.Fatalf("first SyncOnce: %v", err)
+	}
+	<-factory.fakes[0].started
+
+	// Replace the stored copy unchanged: the UpdateTime advances, the spec does not.
+	replaced, err := crud.Replace(ctx, created)
+	if err != nil {
+		t.Fatalf("replace: %v", err)
+	}
+	if err := c.SyncOnce(ctx, key); err != nil {
+		t.Fatalf("second SyncOnce: %v", err)
+	}
+
+	// Bounded so a skipped rebuild fails the test instead of hanging it.
+	select {
+	case <-factory.fakes[0].stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("first child was not stopped after an UpdateTime-only change")
+	}
+	if len(factory.fakes) != 2 {
+		t.Fatalf("expected 2 factory calls (start, rebuild), got %d", len(factory.fakes))
+	}
+	<-factory.fakes[1].started
+	if factory.fakes[1].spec != factory.fakes[0].spec {
+		t.Errorf("rebuilt spec = %v, want unchanged %v", factory.fakes[1].spec, factory.fakes[0].spec)
+	}
+	if got, want := factory.fakes[1].specUpdateTime, replaced.GetUpdateTime(); !got.Equal(want) {
+		t.Errorf("rebuilt child specUpdateTime = %v, want %v", got, want)
+	}
+	if factory.fakes[1].specUpdateTime.Equal(factory.fakes[0].specUpdateTime) {
+		t.Errorf("rebuilt child specUpdateTime %v should differ from the first child's", factory.fakes[1].specUpdateTime)
 	}
 }
 

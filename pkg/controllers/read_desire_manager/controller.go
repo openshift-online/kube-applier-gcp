@@ -2,7 +2,8 @@
 //
 // It watches the ReadDesire informer and, for every key, owns the lifecycle of a
 // per-ReadDesire ReadDesireKubernetesController. When a ReadDesire's spec
-// changes, the manager stops the old per-instance controller (waiting for its
+// changes, or its spec document's UpdateTime changes while the spec stays
+// equal, the manager stops the old per-instance controller (waiting for its
 // goroutine to exit) and starts a fresh one.
 package read_desire_manager
 
@@ -79,9 +80,12 @@ type ReadDesireInformerManagingController struct {
 }
 
 type runningInstance struct {
-	spec   kubeapplier.ReadDesireSpec
-	cancel context.CancelFunc
-	done   chan struct{}
+	spec kubeapplier.ReadDesireSpec
+	// specUpdateTime is the spec UpdateTime this child was built with, which it
+	// reports as status.observedDesireUpdateTime.
+	specUpdateTime time.Time
+	cancel         context.CancelFunc
+	done           chan struct{}
 }
 
 // NewReadDesireInformerManagingController constructs a manager that uses the
@@ -237,7 +241,12 @@ func (c *ReadDesireInformerManagingController) processNext(ctx context.Context) 
 }
 
 // SyncOnce reconciles one ReadDesire by ensuring its per-instance controller
-// is running with the desired TargetItem.
+// is running with the desired TargetItem. The child is also rebuilt when the
+// spec document's UpdateTime differs from the one it was built with, even if
+// the spec is equal: the child reports its construction-time UpdateTime as
+// status.observedDesireUpdateTime, so rebuilding lets the observed time follow
+// the spec and the read convergence lag return to 0. A pass in which neither
+// the spec nor its UpdateTime changed is skipped and never restarts the child.
 func (c *ReadDesireInformerManagingController) SyncOnce(ctx context.Context, key keys.ReadDesireKey) (retErr error) {
 	var outcome metrics.SyncOutcome
 	defer metrics.RecordSync(metrics.DesireTypeRead, &outcome, &retErr)
@@ -266,7 +275,7 @@ func (c *ReadDesireInformerManagingController) SyncOnce(ctx context.Context, key
 	cur, exists := c.running[key]
 	c.mu.Unlock()
 
-	if exists && cur.spec == desire.Spec {
+	if exists && cur.spec == desire.Spec && cur.specUpdateTime.Equal(desire.GetUpdateTime()) {
 		outcome.Set(metrics.ReasonSkipped)
 		return nil
 	}
@@ -292,7 +301,7 @@ func (c *ReadDesireInformerManagingController) SyncOnce(ctx context.Context, key
 	childCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	c.mu.Lock()
-	c.running[key] = &runningInstance{spec: desire.Spec, cancel: cancel, done: done}
+	c.running[key] = &runningInstance{spec: desire.Spec, specUpdateTime: desire.GetUpdateTime(), cancel: cancel, done: done}
 	c.mu.Unlock()
 
 	go func() {

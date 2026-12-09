@@ -2,7 +2,7 @@ BINARY ?= kube-applier-gcp
 IMAGE  ?= kube-applier-gcp
 TAG    ?= latest
 
-.PHONY: build test vet image clean kind-setup emulator run-local
+.PHONY: build test vet chart-test image clean kind-setup emulator run-local
 
 build:
 	go build -o $(BINARY) .
@@ -12,6 +12,9 @@ test:
 
 vet:
 	go vet ./...
+
+chart-test:
+	REQUIRE_HELM=1 go test ./internal/charttest/ -count=1
 
 image:
 	docker build -t $(IMAGE):$(TAG) .
