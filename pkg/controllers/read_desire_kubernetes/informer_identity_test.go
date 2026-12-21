@@ -111,7 +111,12 @@ func TestChildInformerIdentity_BoundedAcrossChildren(t *testing.T) {
 	dyn := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
 	first := kubeapplier.ResourceReference{Version: "v1", Resource: "configmaps", Namespace: "default", Name: "cm"}
 
-	children := []*ReadDesireKubernetesController{newIdentityChild(t, 0, first, dyn)}
+	firstChild := newIdentityChild(t, 0, first, dyn)
+	// client-go publishes the resource-version metric once the store has
+	// received a list result, even if that list is empty.
+	if err := firstChild.informer.GetStore().Replace(nil, "1"); err != nil {
+		t.Fatalf("populate first child's store: %v", err)
+	}
 	afterOne := informerSeries(t, family)
 	if got := childSeriesCount(afterOne); got != 1 {
 		t.Fatalf("after 1 child: %d series with resource=%s, want exactly 1: %v", got, childInformerResource, sortedLabelSets(afterOne))
@@ -127,10 +132,10 @@ func TestChildInformerIdentity_BoundedAcrossChildren(t *testing.T) {
 		{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "x", Name: "d1"},
 	}
 	for i, target := range more {
-		children = append(children, newIdentityChild(t, i+1, target, dyn))
-	}
-	if len(children) != 7 {
-		t.Fatalf("built %d children, want 7", len(children))
+		child := newIdentityChild(t, i+1, target, dyn)
+		if err := child.informer.GetStore().Replace(nil, "1"); err != nil {
+			t.Fatalf("populate child %d's store: %v", i+1, err)
+		}
 	}
 
 	afterSeven := informerSeries(t, family)
