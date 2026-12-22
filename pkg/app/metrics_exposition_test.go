@@ -19,12 +19,15 @@ import (
 	"github.com/prometheus/common/expfmt"
 	"github.com/prometheus/common/model"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/rest"
+	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
@@ -600,6 +603,36 @@ func labelMap[P interface {
 	return out
 }
 
+func startReadDesireInformer(t *testing.T) {
+	t.Helper()
+	gvr := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(), map[schema.GroupVersionResource]string{gvr: "ConfigMapList"},
+	)
+	dyn.PrependReactor("list", "configmaps", func(clienttesting.Action) (bool, runtime.Object, error) {
+		list := &unstructured.UnstructuredList{}
+		list.SetAPIVersion("v1")
+		list.SetKind("ConfigMapList")
+		list.SetResourceVersion("1")
+		return true, list, nil
+	})
+	key := keys.ReadDesireKey{ClusterID: "c", NodePoolName: "n", Name: "scrape"}
+	target := kubeapplier.ResourceReference{Version: "v1", Resource: "configmaps", Namespace: "default", Name: "cm"}
+	child, err := read_desire_kubernetes.NewReadDesireKubernetesController(
+		key, kubeapplier.ReadDesireSpec{TargetItem: target}, time.Unix(0, 1), dyn,
+		listertesting.NewFakeCRUD[kubeapplier.ReadDesire, *kubeapplier.ReadDesire](),
+	)
+	if err != nil {
+		t.Fatalf("create read desire controller: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		child.Run(t.Context())
+	}()
+	t.Cleanup(func() { <-done })
+}
+
 // TestMetricsExposition_InformerIdentitiesBounded asserts every informer_*
 // series carries one of the four enumerated identities, with group and version
 // present and empty (D-05). It never asserts an informer_store_resource_version
@@ -607,6 +640,17 @@ func labelMap[P interface {
 func TestMetricsExposition_InformerIdentitiesBounded(t *testing.T) {
 	queueSources.ensure(t)
 	informerSources.ensure(t)
+	startReadDesireInformer(t)
+	// The store gauge appears only after the initial list's resource version
+	// is applied. Wait for it before checking all informer labels.
+	if err := wait.PollUntilContextTimeout(t.Context(), 20*time.Millisecond, 10*time.Second, true, func(context.Context) (bool, error) {
+		family := scrapeMetrics(t)["informer_store_resource_version"]
+		return slices.ContainsFunc(family.GetMetric(), func(m *dto.Metric) bool {
+			return labelMap(m.GetLabel())["resource"] == string(metrics.InformerReadDesireKubeTargets)
+		}), nil
+	}); err != nil {
+		t.Fatalf("wait for read desire store metric: %v", err)
+	}
 	mfs := scrapeMetrics(t)
 
 	allowedResources := []string{
