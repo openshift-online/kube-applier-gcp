@@ -1,11 +1,11 @@
-FROM registry.access.redhat.com/hi/go:1.27 AS builder
+FROM registry.access.redhat.com/hi/go:1.27-fips-builder AS builder
 WORKDIR /opt/app-root/src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -buildvcs=false -o /opt/app-root/src/kube-applier-gcp .
 
-FROM registry.access.redhat.com/ubi9/ubi-micro:9.9-1797409667
+FROM registry.access.redhat.com/hi/static:latest
 
 LABEL name="kube-applier-gcp" \
       com.redhat.component="kube-applier-gcp" \
@@ -18,9 +18,7 @@ LABEL name="kube-applier-gcp" \
       url="https://github.com/openshift-online/kube-applier-gcp" \
       vendor="Red Hat, Inc."
 
-RUN mkdir /app && chown 65532:65532 /app
-COPY --from=builder /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem /etc/ssl/certs/ca-certificates.crt
-COPY --from=builder /opt/app-root/src/kube-applier-gcp /app/kube-applier-gcp
-USER 65532:65532
 WORKDIR /app
+COPY --from=builder --chown=65532:65532 /opt/app-root/src/kube-applier-gcp /app/kube-applier-gcp
+USER 65532:65532
 ENTRYPOINT ["/app/kube-applier-gcp"]
